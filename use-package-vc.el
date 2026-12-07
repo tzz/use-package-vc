@@ -4,7 +4,7 @@
 
 ;; Author: Teodor Zlatanov <tzz@lifelogs.com>
 ;; Maintainer: Teodor Zlatanov <tzz@lifelogs.com>
-;; Version: 0.1.0
+;; Version: 0.2.0
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: tools, package
 ;; URL: https://github.com/tzz/use-package-vc
@@ -47,6 +47,14 @@
 ;;   m/u  mark / unmark the package at point
 ;;   x    upgrade the marked packages, one after another
 ;;   q    bury the buffer
+;;
+;; One package at a time, without the buffer:
+;;
+;;   M-x use-package-vc-upgrade NAME
+;;
+;; fetches, reviews the same way when the policy asks, pulls, and
+;; reloads; it is what a keybinding or another tool calls when it knows
+;; the package it wants moved (Monk's package-update agent does).
 ;;
 ;; Only Git repositories are inspected for "behind" status; packages
 ;; under other backends are listed and can be upgraded but show no
@@ -221,6 +229,24 @@ deadline is reported as an error and its process killed."
   "Alist (NAME . PLIST) of the last scan.
 PLIST holds :desc :dir :git :branch :behind :last :error :marked :state.")
 
+(defun use-package-vc--inspect (desc &optional fetch-error old)
+  "Return the row (NAME . PLIST) for package DESC, read from its checkout.
+FETCH-ERROR is what the fetch of its repository said when it failed,
+or nil.  OLD is the previous row plist, whose mark and state carry
+over; a failed fetch sets the state to `failed'."
+  (let* ((name (package-desc-name desc))
+         (dir (use-package-vc--dir desc))
+         (git (and dir (use-package-vc--git-p dir)))
+         (err (and git fetch-error)))
+    (cons name
+          (list :desc desc :dir dir :git git
+                :branch (and git (use-package-vc--branch dir))
+                :behind (and git (use-package-vc--behind dir))
+                :last (and git (use-package-vc--last-upstream-commit dir))
+                :error err
+                :marked (plist-get old :marked)
+                :state (or (and err 'failed) (plist-get old :state))))))
+
 (defun use-package-vc--scan (&optional fetch)
   "Inspect every VC package; with FETCH, fetch all repositories first.
 Fetches run in parallel.
@@ -230,24 +256,14 @@ Fill `use-package-vc--rows'."
                                        (let ((dir (use-package-vc--dir d)))
                                          (and dir (use-package-vc--git-p dir) dir)))
                                      descs)))
-         (fetch-results (and fetch git-dirs (use-package-vc--fetch-all git-dirs)))
-         (rows nil))
-    (dolist (desc descs)
-      (let* ((name (package-desc-name desc))
-             (dir (use-package-vc--dir desc))
-             (git (and dir (use-package-vc--git-p dir)))
-             (old (cdr (assq name use-package-vc--rows)))
-             (err (and git (cdr (assoc dir fetch-results)))))
-        (push (cons name
-                    (list :desc desc :dir dir :git git
-                          :branch (and git (use-package-vc--branch dir))
-                          :behind (and git (use-package-vc--behind dir))
-                          :last (and git (use-package-vc--last-upstream-commit dir))
-                          :error err
-                          :marked (plist-get old :marked)
-                          :state (or (and err 'failed) (plist-get old :state))))
-              rows)))
-    (setq use-package-vc--rows (nreverse rows))))
+         (fetch-results (and fetch git-dirs (use-package-vc--fetch-all git-dirs))))
+    (setq use-package-vc--rows
+          (mapcar (lambda (desc)
+                    (use-package-vc--inspect
+                     desc
+                     (cdr (assoc (use-package-vc--dir desc) fetch-results))
+                     (cdr (assq (package-desc-name desc) use-package-vc--rows))))
+                  descs))))
 
 (defun use-package-vc--entries ()
   "`tabulated-list-entries' from `use-package-vc--rows'."
@@ -301,12 +317,9 @@ Fill `use-package-vc--rows'."
   (use-package-vc--scan (not no-fetch))
   (tabulated-list-revert))
 
-(defun use-package-vc-show-log ()
-  "Show the commits the package at point would receive on upgrade."
-  (interactive)
-  (let* ((name (tabulated-list-get-id))
-         (p (use-package-vc--row name))
-         (dir (plist-get p :dir))
+(defun use-package-vc--show-log (name p)
+  "Show the commits package NAME (row plist P) would receive on upgrade."
+  (let* ((dir (plist-get p :dir))
          (up (and (plist-get p :git) (use-package-vc--upstream dir))))
     (unless up (user-error "%s: no Git upstream to compare with" name))
     (use-package-vc--show-popup
@@ -316,12 +329,15 @@ Fill `use-package-vc--rows'."
          "")
      name)))
 
-(defun use-package-vc-show-diff ()
-  "Show the diff the package at point would receive on upgrade."
+(defun use-package-vc-show-log ()
+  "Show the commits the package at point would receive on upgrade."
   (interactive)
-  (let* ((name (tabulated-list-get-id))
-         (p (use-package-vc--row name))
-         (dir (plist-get p :dir))
+  (let ((name (tabulated-list-get-id)))
+    (use-package-vc--show-log name (use-package-vc--row name))))
+
+(defun use-package-vc--show-diff (name p)
+  "Show the diff package NAME (row plist P) would receive on upgrade."
+  (let* ((dir (plist-get p :dir))
          (up (and (plist-get p :git) (use-package-vc--upstream dir))))
     (unless up (user-error "%s: no Git upstream to compare with" name))
     (let ((buf (get-buffer-create (format "*VC Packages: %s diff*" name))))
@@ -333,6 +349,12 @@ Fill `use-package-vc--rows'."
           (goto-char (point-min))
           (setq buffer-read-only t)))
       (pop-to-buffer buf))))
+
+(defun use-package-vc-show-diff ()
+  "Show the diff the package at point would receive on upgrade."
+  (interactive)
+  (let ((name (tabulated-list-get-id)))
+    (use-package-vc--show-diff name (use-package-vc--row name))))
 
 (defun use-package-vc--show-popup (bufname text name)
   "Display TEXT in read-only buffer BUFNAME about package NAME."
@@ -433,7 +455,7 @@ the incoming log and asks directly."
             ;; `package-review' throws `review-failed' on "no" and
             ;; deletes the dir it was given; that is our temp tree.
             (save-window-excursion
-              (use-package-vc-show-log)
+              (use-package-vc--show-log name p)
               (if (eq (catch 'review-failed
                         (package-review desc tmp desc)
                         'accepted)
@@ -451,7 +473,7 @@ the incoming log and asks directly."
   "Review prompt for NAME (row plist P) on an Emacs without `package-review'."
   (let ((dir (plist-get p :dir)))
     (save-window-excursion
-      (use-package-vc-show-log)
+      (use-package-vc--show-log name p)
       (pcase (car (read-multiple-choice
                    (format "Upgrade %s (%d behind)?" name (or (plist-get p :behind) 0))
                    '((?y "yes" "Pull and rebuild this package")
@@ -462,7 +484,7 @@ the incoming log and asks directly."
         (?y 'yes)
         (?s 'skip)
         (?a 'abort)
-        (?d (use-package-vc-show-diff) (use-package-vc--review-fallback name p))
+        (?d (use-package-vc--show-diff name p) (use-package-vc--review-fallback name p))
         (?b (dired dir) (use-package-vc--review-fallback name p))))))
 
 (defun use-package-vc--upgrade-one (name p)
@@ -490,6 +512,19 @@ Return `upgraded' or `failed'.
            'failed))
       (remove-hook 'vc-post-command-functions watcher))))
 
+(defun use-package-vc--review-and-upgrade (name p)
+  "Review NAME (row plist P) when the policy asks, then pull and rebuild it.
+Return `upgraded', `failed', `skipped' (the review said no to this
+one), or `abort' (the review said to stop here)."
+  (pcase (if (use-package-vc--review-p (plist-get p :desc))
+             (use-package-vc--review name p)
+           'yes)
+    ('abort 'abort)
+    ('skip 'skipped)
+    ('yes
+     (message "use-package-vc: upgrading %s..." name)
+     (use-package-vc--upgrade-one name p))))
+
 (defun use-package-vc-execute ()
   "Upgrade the marked packages one after another, reviewing when required."
   (interactive)
@@ -500,18 +535,12 @@ Return `upgraded' or `failed'.
     (unless marked (user-error "No packages marked; U marks those behind"))
     (catch 'abort
       (pcase-dolist (`(,name . ,p) marked)
-        (let ((decision (if (use-package-vc--review-p (plist-get p :desc))
-                            (use-package-vc--review name p)
-                          'yes)))
-          (pcase decision
-            ('abort (setq aborted t) (throw 'abort nil))
-            ('skip (push (cons name 'skipped) results)
-                   (use-package-vc--set name :marked nil :state 'skipped))
-            ('yes
-             (message "use-package-vc: upgrading %s..." name)
-             (let ((state (use-package-vc--upgrade-one name p)))
-               (push (cons name state) results)
-               (use-package-vc--set name :marked nil :state state)))))))
+        (let ((state (use-package-vc--review-and-upgrade name p)))
+          (when (eq state 'abort)
+            (setq aborted t)
+            (throw 'abort nil))
+          (push (cons name state) results)
+          (use-package-vc--set name :marked nil :state state))))
     ;; re-read revs so "behind" reflects the pulls
     (use-package-vc--scan nil)
     (tabulated-list-revert)
@@ -605,6 +634,9 @@ the option says so, and only if the feature is loaded at all."
         tabulated-list-entries #'use-package-vc--entries)
   (tabulated-list-init-header))
 
+(defconst use-package-vc-buffer-name "*VC Packages*"
+  "Name of the buffer `use-package-vc-list' shows.")
+
 ;;;###autoload
 (defun use-package-vc-list (&optional no-fetch)
   "List packages installed from version control, with upgrade status.
@@ -612,13 +644,78 @@ Fetches every repository first unless NO-FETCH (a prefix argument) or
 `use-package-vc-fetch-on-open' is nil.  See `use-package-vc-mode' for
 the keys."
   (interactive "P")
-  (let ((buf (get-buffer-create "*VC Packages*")))
+  (let ((buf (get-buffer-create use-package-vc-buffer-name)))
     (with-current-buffer buf
       (unless (derived-mode-p 'use-package-vc-mode)
         (use-package-vc-mode))
       (use-package-vc--scan (and use-package-vc-fetch-on-open (not no-fetch)))
       (tabulated-list-print t))
     (pop-to-buffer buf)))
+
+;;;; One package, by name
+;;
+;; For callers outside the list: a keybinding, a package-update agent
+;; that found the checkout behind, `M-x'.  The review is the same one
+;; `x' gives in the list, so whatever wraps `package-review' applies.
+
+(defun use-package-vc--refresh-list-row (name state)
+  "Re-read NAME's row in the list buffer, when it is open, and show STATE."
+  (let ((buf (get-buffer use-package-vc-buffer-name)))
+    (when (and buf (buffer-live-p buf))
+      (with-current-buffer buf
+        (when (derived-mode-p 'use-package-vc-mode)
+          (use-package-vc--scan nil)
+          (let ((cell (assq name use-package-vc--rows)))
+            (when cell
+              (setcdr cell (plist-put (cdr cell) :state state))))
+          (tabulated-list-revert))))))
+
+;;;###autoload
+(defun use-package-vc-upgrade (name &optional no-fetch)
+  "Upgrade package NAME, installed from version control, with its review.
+NAME is a symbol; interactively, one of the installed VC packages.  Its
+repository is fetched first unless NO-FETCH.  At its upstream head
+nothing happens.  Otherwise, when `use-package-vc-review-policy' asks,
+the review is the one `use-package-vc-execute' gives: on Emacs 31
+`package-review' on a temporary checkout of the incoming head, with
+whatever advises it; elsewhere the incoming log and a prompt.  Then
+`package-vc-upgrade' pulls and rebuilds, and the loaded code is brought
+up to date per `use-package-vc-reload-after-upgrade'.
+
+Works without the *VC Packages* buffer; when that buffer is open its
+row is refreshed.  Return `upgraded', `current', `skipped' (the review
+said no) or `failed'.  Signal when NAME is not an installed VC package
+or its checkout is not a Git repository."
+  (interactive
+   (list (intern (completing-read "Upgrade VC package: "
+                                  (mapcar #'package-desc-name (use-package-vc--packages))
+                                  nil t))))
+  (let* ((name (if (stringp name) (intern name) name))
+         (desc (seq-find (lambda (d) (eq (package-desc-name d) name))
+                         (use-package-vc--packages)))
+         (dir (and desc (use-package-vc--dir desc))))
+    (unless desc
+      (user-error "%s is not an installed VC package" name))
+    (unless (and dir (use-package-vc--git-p dir))
+      (user-error "%s: no Git checkout to compare with its upstream" name))
+    (let* ((fetch (and (not no-fetch) (use-package-vc--fetch-all (list dir))))
+           (p (cdr (use-package-vc--inspect desc (cdr (assoc dir fetch)))))
+           (behind (plist-get p :behind))
+           (state (cond
+                   ((plist-get p :error)
+                    (message "use-package-vc: %s: %s" name (plist-get p :error))
+                    'failed)
+                   ((and behind (zerop behind))
+                    (message "use-package-vc: %s is at its upstream head" name)
+                    'current)
+                   (t (pcase (use-package-vc--review-and-upgrade name p)
+                        ('abort 'skipped)
+                        (other other))))))
+      (when (eq state 'upgraded)
+        (use-package-vc--reload-packages (list name)))
+      (use-package-vc--refresh-list-row name state)
+      (message "use-package-vc: %s %s" name state)
+      state)))
 
 (provide 'use-package-vc)
 ;;; use-package-vc.el ends here

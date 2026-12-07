@@ -112,6 +112,13 @@
               ";;; upvc-fixture.el ends here\n"))
     (use-package-vc-testdrive--git dir "commit" "-q" "-am" (format "Bump to %d" n))))
 
+(defun use-package-vc-testdrive--fixture-value ()
+  "What the loaded fixture's function returns now, or nil when it is not loaded.
+The function is defined by the fixture the drive installs, so the
+compiler cannot know it; it is looked up by name."
+  (let ((fn (intern-soft "upvc-fixture-value")))
+    (and fn (fboundp fn) (ignore-errors (funcall fn)))))
+
 (defun use-package-vc-testdrive--row (name)
   "The row plist for NAME in the current *VC Packages* buffer."
   (cdr (assq name use-package-vc--rows)))
@@ -255,9 +262,9 @@
                   ;; 8. `always': the unload+require made the new definition live
                   (use-package-vc-testdrive--step
                    "reload-after-upgrade always: loaded fixture now returns 3"
-                   (eql (ignore-errors (funcall 'upvc-fixture-value)) 3)
+                   (eql (use-package-vc-testdrive--fixture-value) 3)
                    (format "upvc-fixture-value => %S, featurep %S"
-                           (ignore-errors (funcall 'upvc-fixture-value)) (featurep name)))
+                           (use-package-vc-testdrive--fixture-value) (featurep name)))
 
                   ;; 9. a NAME-reload command is preferred and no question is asked
                   (cl-letf (((symbol-function 'upvc-fixture-reload)
@@ -269,6 +276,53 @@
                    "NAME-reload command is called instead of unload-feature"
                    (= reload-calls 1)
                    (format "upvc-fixture-reload calls: %d" reload-calls))
+
+                  ;; 10. by name, without the list: at the head, nothing asked
+                  (setq asked nil answers '(?y))
+                  (use-package-vc-testdrive--step
+                   "use-package-vc-upgrade at the upstream head says current, asks nothing"
+                   (and (eq (use-package-vc-upgrade name) 'current) (null asked))
+                   (format "prompts: %S" asked))
+
+                  ;; 11. upstream moves again; by name: one review, pulled, reloaded
+                  (with-temp-file (expand-file-name "upvc-fixture.el" upstream)
+                    (insert ";;; upvc-fixture.el --- fixture  -*- lexical-binding: t; -*-\n"
+                            ";; Version: 0.4\n;;; Code:\n"
+                            "(defun upvc-fixture-value () 4)\n"
+                            "(provide 'upvc-fixture)\n;;; upvc-fixture.el ends here\n"))
+                  (use-package-vc-testdrive--git upstream "commit" "-q" "-am" "Bump to 4")
+                  (setq asked nil answers '(?y))
+                  (let ((state (use-package-vc-upgrade name)))
+                    (use-package-vc-testdrive--step
+                     "use-package-vc-upgrade by name: reviewed once, upgraded, new value live"
+                     (and (eq state 'upgraded) (= (length asked) 1)
+                          (eql (use-package-vc-testdrive--fixture-value) 4))
+                     (format "state=%S prompts=%S value=%S" state (length asked)
+                             (use-package-vc-testdrive--fixture-value))))
+                  (let ((row (with-current-buffer buf (use-package-vc-testdrive--row name))))
+                    (use-package-vc-testdrive--step
+                     "the open list shows the row upgraded and 0 behind after the by-name upgrade"
+                     (and (eq (plist-get row :state) 'upgraded) (eql (plist-get row :behind) 0))
+                     (format "state=%S behind=%S" (plist-get row :state) (plist-get row :behind))))
+
+                  ;; 12. the review says no: skipped, checkout stays
+                  (with-temp-file (expand-file-name "upvc-fixture.el" upstream)
+                    (insert ";;; upvc-fixture.el --- fixture  -*- lexical-binding: t; -*-\n"
+                            ";; Version: 0.5\n;;; Code:\n"
+                            "(defun upvc-fixture-value () 5)\n"
+                            "(provide 'upvc-fixture)\n;;; upvc-fixture.el ends here\n"))
+                  (use-package-vc-testdrive--git upstream "commit" "-q" "-am" "Bump to 5")
+                  ;; "no" to the review, then "yes" to going on without it
+                  (setq asked nil answers '(?n ?y))
+                  (let ((state (use-package-vc-upgrade name))
+                        (checkout (package-vc--checkout-dir (cadr (assq name package-alist)))))
+                    (use-package-vc-testdrive--step
+                     "use-package-vc-upgrade with the review answered no: skipped, checkout unmoved"
+                     (and (eq state 'skipped)
+                          (not (equal (use-package-vc-testdrive--git checkout "rev-parse" "HEAD")
+                                      (use-package-vc-testdrive--git upstream "rev-parse" "HEAD")))
+                          (eql (use-package-vc-testdrive--fixture-value) 4))
+                     (format "state=%S prompts=%S" state (length asked))))
                   (kill-buffer buf)))
             (error
              (use-package-vc-testdrive--step "drive aborted" nil (error-message-string err))))
